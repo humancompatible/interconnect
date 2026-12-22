@@ -5,6 +5,7 @@ output of one node (``state_node``), and a population node picks one of ``m`` re
 every pass.  One pass of the graph from a state ``y`` with the mode held at ``i`` is the map
 ``w_i(y)``.
 
+    pass_jacobian  Jacobian of one full pass of the last run, over the whole state of the loop
     one_pass     one ``run(1)`` pass from a chosen state, optionally with the mode forced
     mode_maps    w_i(y_j) at chosen states
     mode_slopes  D[j, i] = |w_i'(y_j)|, how much mode i stretches distances at the state y_j
@@ -44,8 +45,47 @@ def _population(system, population):
     return populations[0]
 
 
+def pass_jacobian(system, k=-1):
+    """Jacobian of one full pass of the last run: d(state at the end of pass k) / d(state at its start).
+
+    Rows and columns follow ``system.state_components()`` (each component flattened); components
+    that are not floating-point tensors (e.g. an integer ladder rung) are left out.
+
+    Cheap check: raises if a component at the end of the pass has no autograd path to the state at
+    its start. That happens when a logic cuts the graph inside the pass (e.g. ``.detach()`` or
+    re-rooting its inputs), which would otherwise give a silent zero instead of the real slope.
+
+    :param k: index into ``system.state_trace``; the default is the last pass.
+    :return: (J, names): ``J`` a 2-D tensor, ``names`` the components in its row/column order.
+    """
+    entry = system.state_trace[k]
+    if entry["start"] is None:
+        raise ValueError("This segment is the start-up segment of a run without initial_state, "
+                         "not a full pass; use a later pass or run with initial_state.")
+    names = [n for n, v in entry["start"].items()
+             if isinstance(v, torch.Tensor) and v.is_floating_point()]
+    start = [entry["start"][n] for n in names]
+    rows = []
+    for name in names:
+        end = entry["end"][name].reshape(-1)
+        if not end.requires_grad:
+            raise ValueError(f"State component {name} has no autograd path to the state at the start "
+                             f"of the pass: some logic cuts the graph inside the pass (e.g. .detach()).")
+        for i in range(end.shape[0]):
+            grads = torch.autograd.grad(end[i], start, retain_graph=True, allow_unused=True)
+            rows.append(torch.cat([torch.zeros(s.numel(), dtype=end.dtype) if g is None else g.reshape(-1).to(end.dtype)
+                                   for g, s in zip(grads, start)]))
+            if all(g is None for g in grads):
+                raise ValueError(f"State component {name} has no autograd path to the state at the start "
+                                 f"of the pass: some logic cuts the graph inside the pass (e.g. .detach()).")
+    return torch.stack(rows).detach(), names
+
+
 def one_pass(system, state_node, state, mode=None, population=None):
-    """Output of ``state_node`` after one ``run(1)`` pass that starts from ``state``.
+    """Output of ``state_node`` after one pass of the loop that starts from ``state``.
+
+    The loop is cut at ``state_node`` for this pass (it is made the checkpoint temporarily), so its
+    output must be the whole state there: ``system.state_components()`` must be ``[state_node]``.
 
     :param state: tensor that ``state_node`` holds before the pass; autograd connections are kept.
     :param mode: mode forced on the population for this pass; ``None`` leaves the random draw.
@@ -55,14 +95,21 @@ def one_pass(system, state_node, state, mode=None, population=None):
     if mode is not None and not hasattr(logic, "forced_mode"):
         raise ValueError("The population's logic has no 'forced_mode' attribute.")
     previous = getattr(logic, "forced_mode", None)
+    previous_checkpoint = system.checkpointNode
     if mode is not None:
         logic.forced_mode = mode
     try:
-        system.run(1, disable_tqdm=True, initial_outputs={state_node: state})
+        system.set_checkpoint_node(state_node)
+        components = system.state_components()
+        if components != [state_node.name]:
+            raise ValueError(f"Cut at {state_node.name}, the state of the loop is {components}, "
+                             f"not the output of {state_node.name} alone.")
+        system.run(1, disable_tqdm=True, initial_state={state_node.name: state})
     finally:
+        system.set_checkpoint_node(previous_checkpoint)
         if mode is not None:
             logic.forced_mode = previous
-    return state_node.history[0]
+    return system.state_trace[0]["end"][state_node.name]
 
 
 def mode_maps(system, state_node, states, modes, population=None):

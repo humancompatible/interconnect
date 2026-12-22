@@ -90,6 +90,13 @@ class IfElseLadderLogic:
         self.level = self.initial_level if level is None else int(level)
         self.level_history = []
 
+    # Memory interface used by ControlSystem.run(): the rung is carried from one pass to the next.
+    def get_state(self):
+        return {"level": self.level}
+
+    def set_state(self, state):
+        self.level = int(state["level"])
+
     def forward(self, values):
         self.tensors["e"] = values["e"]
         # Sign convention: the reference is 0 and the filter feeds back -y / K,
