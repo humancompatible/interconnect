@@ -46,7 +46,7 @@ class ControlSystem:
 
     def remove_node(self, node):
         """
-        Remove a node from the control system.
+        Remove a node from the control system, together with its connections to other nodes.
 
         :param node: The node to remove from the control system.
         :type node: Node object (e.g. Controller, Filter, Population), required
@@ -58,11 +58,15 @@ class ControlSystem:
         #if the node is not in the list of nodes, raise an error
         if node not in self.nodes:
             raise ValueError("Node is not in the list of nodes.")
+        for other in self.nodes:
+            other.inputs = [n for n in other.inputs if n is not node]
+            other.outputs = [n for n in other.outputs if n is not node]
+        node.inputs, node.outputs = [], []
         self.nodes.remove(node)
 
     def remove_nodes(self, nodes):
         """
-        Remove multiple nodes from the control system.
+        Remove multiple nodes from the control system, together with their connections to other nodes.
 
         :param nodes: A list of nodes to remove from the control system.
         :type nodes: List of Node objects (e.g. Controller, Filter, Population), required
@@ -74,7 +78,7 @@ class ControlSystem:
         for node in nodes:
             if node not in self.nodes:
                 raise ValueError(f"Node {node.name} is not in the list of nodes.")
-            self.nodes.remove(node)
+            self.remove_node(node)
 
     def connect_nodes(self, node1, node2):
         """
@@ -465,9 +469,9 @@ class ControlSystem:
 
         Returns a dict with
             ``before``   nodes the loop does not feed (e.g. reference signals), evaluated once, first,
-            ``startup``  the start-up segment of a run without ``initial_state``: the nodes reachable
-                         from the start node and the ``before`` nodes without passing through the
-                         checkpoint, in pass order,
+            ``startup``  the start-up segment of a run without ``initial_state``: the nodes of a pass
+                         reachable from the start node without passing through the checkpoint, in
+                         pass order,
             ``order``    one full pass: every node the loop feeds, i.e. the loop itself (the
                          checkpoint last) and nodes that only read from it, each once,
             ``loop``     the nodes of the checkpoint's loop.
@@ -503,7 +507,7 @@ class ControlSystem:
 
         before = [node for node in order if node not in fed]
         in_pass = [node for node in order if node in fed]
-        started = self._reachable(before + [self.startNode],
+        started = self._reachable([self.startNode],
                                   lambda n: [v for v in n.outputs if kept(n, v)])
         return {"before": before, "startup": [node for node in in_pass if node in started],
                 "order": in_pass, "loop": loop}

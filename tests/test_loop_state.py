@@ -20,7 +20,7 @@ from humancompatible.interconnect.simulators.nodes.reference import ReferenceSig
 from humancompatible.interconnect.simulators.simulation import Simulation
 from humancompatible.interconnect.simulators.logic.delays.exponentialSmoothingDelay import ESDelayLogic
 from humancompatible.interconnect.simulators.logic.controllers.pi_controller import PiControllerLogic
-from humancompatible.interconnect.guarantees.contraction import get_jacobian_norm, pass_jacobian
+from humancompatible.interconnect.guarantees.contraction import get_jacobian_norm, one_pass, pass_jacobian
 
 ALPHA, R = 0.3, 1.0
 GAINS = (3.0, 5.0, -2.0, 6.0)
@@ -159,6 +159,14 @@ def test_a_monitor_with_memory_is_part_of_the_state():
     assert torch.allclose(J, expected, atol=1e-6)
 
 
+def test_removing_a_node_removes_its_connections():
+    sim = TinyLoop(g=3.0)
+    m = with_monitor(sim, ScaleLogic(0.5))
+    sim.system.remove_node(m)
+    assert m not in sim.system.get_node("Z").outputs
+    sim.system.run(3, disable_tqdm=True)
+
+
 class FeedForwardLoop(Simulation):
     """r -> A1 -> P -> A2 -> A1 (checkpoint A1), and r -> FF -> A2 beside the loop.
 
@@ -228,6 +236,12 @@ def test_one_pass_from_a_set_state_matches_the_hand_computation(s0):
     sim.system.run(1, disable_tqdm=True, initial_state={"Z.s": torch.tensor([s0])})
     assert float(sim.system.state_trace[0]["end"]["Z.s"]) == pytest.approx(one_pass_formula(s0, 3.0), rel=1e-5)
 
+
+def test_one_pass_at_a_delay_starts_from_its_memory():
+    sim = TinyLoop(g=3.0, checkpoint="A1")
+    s_next = one_pass(sim.system, "Z", torch.tensor([0.4]))
+    assert float(s_next) == pytest.approx(one_pass_formula(0.4, 3.0), rel=1e-5)
+    assert sim.system.checkpointNode.name == "A1"  # restored
 
 def test_run_from_a_state_makes_exactly_the_requested_passes():
     sim = TinyLoop(g=3.0, checkpoint="Z")

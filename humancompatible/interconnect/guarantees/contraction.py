@@ -85,7 +85,8 @@ def one_pass(system, state_node, state, mode=None, population=None):
     """Output of ``state_node`` after one pass of the loop that starts from ``state``.
 
     The loop is cut at ``state_node`` for this pass (it is made the checkpoint temporarily), so its
-    output must be the whole state there: ``system.state_components()`` must be ``[state_node]``.
+    output must be the whole state there: ``system.state_components()`` must be a single component,
+    e.g. ``P1``, or ``Z.s`` for a delay Z whose output is its memory ``s``.
 
     :param state: tensor that ``state_node`` holds before the pass; autograd connections are kept.
     :param mode: mode forced on the population for this pass; ``None`` leaves the random draw.
@@ -101,15 +102,16 @@ def one_pass(system, state_node, state, mode=None, population=None):
     try:
         system.set_checkpoint_node(state_node)
         components = system.state_components()
-        if components != [state_node.name]:
+        if len(components) != 1:
             raise ValueError(f"Cut at {state_node.name}, the state of the loop is {components}, "
                              f"not the output of {state_node.name} alone.")
-        system.run(1, disable_tqdm=True, initial_state={state_node.name: state})
+        name = components[0]
+        system.run(1, disable_tqdm=True, initial_state={name: state})
     finally:
-        system.set_checkpoint_node(previous_checkpoint)
+        system.checkpointNode = previous_checkpoint
         if mode is not None:
             logic.forced_mode = previous
-    return system.state_trace[0]["end"][state_node.name]
+    return system.state_trace[0]["end"][name]
 
 
 def mode_maps(system, state_node, states, modes, population=None):
