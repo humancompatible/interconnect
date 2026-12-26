@@ -186,6 +186,13 @@ class ControlSystem:
             if unreachable_nodes:
                 errors.append(f"Unreachable nodes detected: {', '.join([node.name for node in unreachable_nodes])}")
 
+            # Check that the checkpoint cuts every cycle, so that one pass has a well-defined order
+            if checkpoint_in_loop:
+                try:
+                    self._schedule()
+                except ValueError as e:
+                    errors.append(str(e))
+
         # check there is at least one population node
         population_nodes = [node for node in self.nodes if node.type == "Population"]
         if len(population_nodes) == 0:
@@ -277,62 +284,36 @@ class ControlSystem:
 
         self.check_system()
 
-        state_locations = self._state_locations()
+        schedule = self._schedule()
+        state_locations = self._state_locations(schedule)
+        # The start-up segment and iterations - 1 full passes: the checkpoint is evaluated `iterations` times.
+        segments = [schedule["startup"]] + [schedule["order"]] * (iterations - 1) if iterations > 0 else []
         for _ in range(reruns):
-            # print("Rerun...")
             self._resetNodes()
             for node in self.nodes:
                 self.run_times[node.name] = []
+            self.iteration_count = 0
 
-            self.iteration_count = 0  # Reset the iteration count before starting
+            for node in schedule["before"]:
+                self._step_node(node, show_trace)
+            for segment in segments:
+                cur_loss = None
+                for node in segment:
+                    self._step_node(node, show_trace)
+                    if node == self.checkpointNode and self.iteration_count not in (0, iterations - 1):
+                        input_signals = self._input_signals(node)
+                        cur_loss = self.loss_function(-input_signals[1], input_signals[0].unsqueeze(0))
+                        self.optimizer.zero_grad()
+                        cur_loss.backward(retain_graph=False)
+                        torch.nn.utils.clip_grad_norm_(self.learning_model.parameters(), 1.0)
+                        self.optimizer.step()
+                self._cut_state(state_locations)
+                self.iteration_count += 1
 
-            queue = deque([self.startNode])
-            visited = set()
-
-            with tqdm(total=20, desc="Training Control System", disable=True) as pbar:
-                while self.iteration_count < iterations:
-                    node = queue.popleft()
-                    if node in visited:
-                        continue
-                    visited.add(node)
-
-                    if show_trace:
-                        print(f"NODE: {node.name}\n   INPUT: {[input_node.outputValue for input_node in node.inputs]}")
-
-                    input_signals = [input_node.outputValue for input_node in node.inputs]
-                    # Flatten the list of lists
-                    input_signals = [signal for signal in input_signals if type(signal) is torch.Tensor]
-
-                    start_time = time.time()
-                    response = node._step(input_signals)
-                    end_time = time.time()
-                    self.run_times[node.name].append(end_time - start_time)
-
-                    if show_trace:
-                        print(f"   OUTPUT: {response}")
-
-                    if node == self.checkpointNode:
-                        if (self.iteration_count != 0) and (self.iteration_count != iterations - 1):
-                            cur_loss = self.loss_function(-input_signals[1], input_signals[0].unsqueeze(0))
-                            self.optimizer.zero_grad()
-                            cur_loss.backward(retain_graph=False)
-                            torch.nn.utils.clip_grad_norm_(self.learning_model.parameters(), 1.0)
-                            self.optimizer.step()
-                        self._cut_state(state_locations)  # the one cut per pass, as in run()
-
-                        self.iteration_count += 1
-
-                        if show_loss and (self.iteration_count != 1):
-                            print(f"Loss: {cur_loss}")
-
-                        if show_trace:
-                            print(f"Checkpoint: Iteration {self.iteration_count - 1}")
-                        visited.clear()  # Clear the visited set for the next iteration
-                        pbar.update(1)  # Update the progress bar
-
-                    for output_node in node.outputs:
-                        if output_node not in visited:
-                            queue.append(output_node)
+                if show_loss and cur_loss is not None:
+                    print(f"Loss: {cur_loss}")
+                if show_trace:
+                    print(f"Checkpoint: Iteration {self.iteration_count - 1}")
 
         self.learning_model.eval()
         torch.save(self.learning_model.state_dict(), destination_file)
@@ -343,17 +324,23 @@ class ControlSystem:
         """
         Run the control system for a specified number of iterations.
 
-        One iteration (one *pass*) ends every time the checkpoint node fires. At that moment the
-        toolkit cuts the autograd graph once: every value that the next pass needs from this one
-        (the *state*, see :meth:`state_components`) is replaced by a fresh autograd leaf with the
-        same value. A gradient therefore never reaches back further than one pass, and logics do not
-        need ``.detach()`` for that. The state before and after every pass is recorded in
-        :attr:`state_trace`, so the Jacobian of one full pass can be taken afterwards.
+        The loop is cut at the checkpoint: the checkpoint's output is the value the next pass starts
+        from. One iteration (one *pass*) evaluates every node the loop feeds exactly once, each after
+        all the nodes it reads from, so the checkpoint is the last node of its loop (see
+        :meth:`_schedule`). Nodes the loop does not feed, such as reference signals, are evaluated
+        once at the start of the run.
 
-        Without ``initial_state`` the run starts from the start node with every node empty, and the
-        first segment (start node up to the first time the checkpoint fires) is a start-up segment,
-        not a full pass; ``iterations`` full passes follow it. With ``initial_state`` the run
-        starts at the checkpoint with the given state and makes exactly ``iterations`` full passes.
+        After every pass the toolkit cuts the autograd graph once: every value that the next pass
+        needs from this one (the *state*, see :meth:`state_components`) is replaced by a fresh
+        autograd leaf with the same value. A gradient therefore never reaches back further than one
+        pass, and logics do not need ``.detach()`` for that. The state before and after every pass
+        is recorded in :attr:`state_trace`, so the Jacobian of one full pass can be taken afterwards.
+
+        Without ``initial_state`` the checkpoint has no output yet, so a start-up segment comes
+        first: the nodes that can be reached from the start node without passing through the
+        checkpoint are evaluated once, with the feedback from the loop still missing. ``iterations``
+        full passes follow it. With ``initial_state`` the run starts from the given state and makes
+        exactly ``iterations`` full passes.
 
         :param iterations: The number of iterations to run the control system for.
         :type iterations: Integer, required
@@ -399,59 +386,48 @@ class ControlSystem:
         for node in self.nodes:
             self.run_times[node.name] = []
         self.iteration_count = 0  # Reset the iteration count before starting
-        structure = self._pass_structure()
-        state_locations = self._state_locations(structure)
+        schedule = self._schedule()
+        state_locations = self._state_locations(schedule)
 
+        for node in schedule["before"]:
+            self._step_node(node, show_trace)
         if initial_state is None:
-            queue = deque([self.startNode])
-            passes_to_run = iterations + 1  # the start-up segment counts as the first one
+            segments = [schedule["startup"]] + [schedule["order"]] * iterations
             self.state_trace = [{"start": None, "end": None}]
         else:
-            # Nodes outside the loop (e.g. reference signals) are evaluated once, then the
-            # state is set and the traversal continues exactly as after a checkpoint.
-            for node in structure["constants"]:
-                self._step_node(node, show_trace)
             start = self._initial_state_values(initial_state, state_locations)
             self._write_state(start, state_locations)
-            queue = deque(structure["queue_after_checkpoint"])
-            passes_to_run = iterations
+            segments = [schedule["order"]] * iterations
             self.state_trace = [{"start": start, "end": None}]
-        visited = set()
+        startup_segments = len(segments) - iterations
 
         with tqdm(total=iterations, desc="Running Control System", disable=disable_tqdm) as pbar:
-            while self.iteration_count < passes_to_run:
-                node = queue.popleft()
-                if node in visited:
-                    continue
-                visited.add(node)
+            for i, segment in enumerate(segments):
+                for node in segment:
+                    self._step_node(node, show_trace)
+                self.iteration_count += 1
+                end, start = self._cut_state(state_locations)
+                self.state_trace[-1]["end"] = end
+                if i < len(segments) - 1:
+                    self.state_trace.append({"start": start, "end": None})
 
-                self._step_node(node, show_trace)
+                if show_trace:
+                    print(f"Checkpoint: Iteration {self.iteration_count - 1}")
+                if i >= startup_segments:
+                    pbar.update(1)
 
-                if node == self.checkpointNode:
-                    self.iteration_count += 1
-                    end, start = self._cut_state(state_locations)
-                    self.state_trace[-1]["end"] = end
-                    if self.iteration_count < passes_to_run:
-                        self.state_trace.append({"start": start, "end": None})
-
-                    if show_trace:
-                        print(f"Checkpoint: Iteration {self.iteration_count - 1}")
-                    visited.clear()  # Clear the visited set for the next iteration
-                    pbar.update(1)  # Update the progress bar
-
-                for output_node in node.outputs:
-                    if output_node not in visited:
-                        queue.append(output_node)
+    @staticmethod
+    def _input_signals(node):
+        """The current outputs of the node's inputs. Inputs that have not produced a tensor yet (in
+        the start-up segment, the feedback from the loop) are left out."""
+        return [input_node.outputValue for input_node in node.inputs if type(input_node.outputValue) is torch.Tensor]
 
     def _step_node(self, node, show_trace=False):
         """Evaluate one node on its inputs' current outputs and record its run time."""
         if show_trace:
             print(f"NODE: {node.name}\n   INPUT: {[input_node.outputValue for input_node in node.inputs]}")
 
-        input_signals = [input_node.outputValue for input_node in node.inputs]
-        # Flatten the list of lists
-        input_signals = [signal for signal in input_signals if type(signal) is torch.Tensor]
-
+        input_signals = self._input_signals(node)
         start_time = time.time()
         response = node._step(input_signals)
         end_time = time.time()
@@ -468,68 +444,84 @@ class ControlSystem:
         """A logic keeps memory between passes if it implements get_state, set_state and reset."""
         return all(callable(getattr(logic, name, None)) for name in ("get_state", "set_state", "reset"))
 
-    def _pass_structure(self, passes=3):
-        """Order in which run() evaluates the nodes, found by replaying its traversal without
-        evaluating anything (the order depends only on the graph, the start and the checkpoint).
+    @staticmethod
+    def _reachable(nodes, neighbours):
+        """The given nodes and every node reachable from them through ``neighbours(node)``."""
+        seen, stack = set(), list(nodes)
+        while stack:
+            node = stack.pop()
+            if node not in seen:
+                seen.add(node)
+                stack.extend(neighbours(node))
+        return seen
+
+    def _schedule(self):
+        """The order in which run() evaluates the nodes, computed once from the connections.
+
+        The loop is cut at the checkpoint: the connections from the checkpoint to the other nodes of
+        its loop carry the value of the previous pass. Without them the graph has no cycle, so every
+        node can be evaluated after all the nodes it reads from ("dependencies first"). Nodes that do
+        not depend on each other keep the order in which they were added to the system.
 
         Returns a dict with
-            ``startup``                 nodes of the start-up segment (start node up to the first checkpoint),
-            ``order``                   nodes of one full pass, in evaluation order,
-            ``constants``               start-up nodes that are not part of a pass (evaluated once, e.g. r),
-            ``outputs_read``            nodes whose output a pass reads before computing it again, i.e.
-                                        the outputs that cross the checkpoint,
-            ``queue_after_checkpoint``  run()'s to-do list of nodes right after the checkpoint fires.
-        """
-        queue, visited = deque([self.startNode]), set()
-        segments, queues_after_checkpoint = [[]], []
-        steps, limit = 0, (passes + 2) * (len(self.nodes) + 1) ** 2
-        while len(segments) <= passes:
-            if not queue or steps > limit:
-                raise ValueError("The traversal does not reach the checkpoint node repeatedly.")
-            steps += 1
-            node = queue.popleft()
-            if node in visited:
-                continue
-            visited.add(node)
-            segments[-1].append(node)
-            if node == self.checkpointNode:
-                visited.clear()
-                segments.append([])
-            for output_node in node.outputs:
-                if output_node not in visited:
-                    queue.append(output_node)
-            if node == self.checkpointNode:
-                queues_after_checkpoint.append(list(queue))
-        order = segments[1]
-        if any(segment != order for segment in segments[2:passes]):
-            raise ValueError("The order of nodes differs between passes; the state of the loop is not defined.")
-        in_pass = set(order)
-        outputs_read, evaluated = [], set()
-        for node in order:
-            for input_node in node.inputs:
-                if input_node in in_pass and input_node not in evaluated and input_node not in outputs_read:
-                    outputs_read.append(input_node)
-            evaluated.add(node)
-        return {"startup": segments[0], "order": order,
-                "constants": [n for n in segments[0] if n not in in_pass],
-                "outputs_read": outputs_read, "queue_after_checkpoint": queues_after_checkpoint[1]}
+            ``before``   nodes the loop does not feed (e.g. reference signals), evaluated once, first,
+            ``startup``  the start-up segment of a run without ``initial_state``: the nodes reachable
+                         from the start node and the ``before`` nodes without passing through the
+                         checkpoint, in pass order,
+            ``order``    one full pass: every node the loop feeds, i.e. the loop itself (the
+                         checkpoint last) and nodes that only read from it, each once,
+            ``loop``     the nodes of the checkpoint's loop.
 
-    def _state_locations(self, structure=None):
+        :raises ValueError: if a cycle does not go through the checkpoint.
+        """
+        checkpoint = self.checkpointNode
+        fed = self._reachable(checkpoint.outputs, lambda n: n.outputs)
+        feeding = self._reachable(checkpoint.inputs, lambda n: n.inputs)
+        loop = (fed & feeding) | {checkpoint}
+
+        def kept(u, v):
+            return not (u is checkpoint and v in loop)
+
+        index = {node: i for i, node in enumerate(self.nodes)}
+        pending = {node: sum(1 for u in node.inputs if kept(u, node)) for node in self.nodes}
+        ready = sorted((node for node in self.nodes if pending[node] == 0), key=index.get)
+        order = []
+        while ready:
+            node = ready.pop(0)
+            order.append(node)
+            for v in node.outputs:
+                if kept(node, v):
+                    pending[v] -= 1
+                    if pending[v] == 0:
+                        ready.append(v)
+            ready.sort(key=index.get)
+        if len(order) < len(self.nodes):
+            left = ", ".join(node.name for node in self.nodes if node not in order)
+            raise ValueError(f"The checkpoint {checkpoint.name} does not cut every cycle: there is a cycle "
+                             f"that does not go through it (among the nodes {left}). The checkpoint must lie "
+                             f"on every cycle, e.g. on the path all parallel branches of the loop share.")
+
+        before = [node for node in order if node not in fed]
+        in_pass = [node for node in order if node in fed]
+        started = self._reachable(before + [self.startNode],
+                                  lambda n: [v for v in n.outputs if kept(n, v)])
+        return {"before": before, "startup": [node for node in in_pass if node in started],
+                "order": in_pass, "loop": loop}
+
+    def _state_locations(self, schedule=None):
         """Where the value of every state component lives: a list of (name, node, key, output_is_read).
 
         ``key`` is None if the value is the node's output, or the name of a memory entry of the node's
         logic. ``output_is_read`` is True if the next pass reads the node's output, so writing the
-        state must also set it. An output that is its logic's own memory (``logic.output_state``) is
-        one component.
+        state must also set it; with the loop cut at the checkpoint, that is the checkpoint's output
+        only. An output that is its logic's own memory (``logic.output_state``) is one component.
         """
-        structure = self._pass_structure() if structure is None else structure
-        state_locations, names = [], set()
-        for node in structure["outputs_read"]:
-            key = getattr(node.logic, "output_state", None) if self._has_memory(node.logic) else None
-            name = node.name if key is None else f"{node.name}.{key}"
-            state_locations.append((name, node, key, True))
-            names.add(name)
-        for node in self.nodes:
+        schedule = self._schedule() if schedule is None else schedule
+        checkpoint = self.checkpointNode
+        key = getattr(checkpoint.logic, "output_state", None) if self._has_memory(checkpoint.logic) else None
+        name = checkpoint.name if key is None else f"{checkpoint.name}.{key}"
+        state_locations, names = [(name, checkpoint, key, True)], {name}
+        for node in schedule["order"]:
             if self._has_memory(node.logic):
                 for key in node.logic.get_state():
                     name = f"{node.name}.{key}"
@@ -541,11 +533,10 @@ class ControlSystem:
     def state_components(self):
         """Names of the components of the loop's state at the checkpoint.
 
-        The state is everything one pass needs from the previous one: the output of every node that
-        a pass reads before computing it again (written as the node's name), and the memory of every
-        logic that implements ``get_state`` / ``set_state`` / ``reset`` (written ``node.key``, e.g.
-        ``Z.s`` for an exponential-smoothing delay named Z). Which values these are depends on where
-        the checkpoint is: the checkpoint is where the loop is cut.
+        The state is everything one pass needs from the previous one: the checkpoint's output (written
+        as the node's name; the loop is cut there), and the memory of every logic in the pass that
+        implements ``get_state`` / ``set_state`` / ``reset`` (written ``node.key``, e.g. ``Z.s`` for an
+        exponential-smoothing delay named Z). Which values these are depends on where the checkpoint is.
 
         :return: list of str
         """

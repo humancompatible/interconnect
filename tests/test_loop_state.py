@@ -14,6 +14,7 @@ import torch
 
 from humancompatible.interconnect.simulators.nodes.aggregator import Aggregator
 from humancompatible.interconnect.simulators.nodes.delay import Delay
+from humancompatible.interconnect.simulators.nodes.filter import Filter
 from humancompatible.interconnect.simulators.nodes.population import Population
 from humancompatible.interconnect.simulators.nodes.reference import ReferenceSignal
 from humancompatible.interconnect.simulators.simulation import Simulation
@@ -104,6 +105,119 @@ def test_state_depends_on_where_the_loop_is_cut():
     assert TinyLoop(g=3.0, checkpoint="A1").system.state_components() == ["A1", "Z.s"]
     # the delay's output is its memory s, so cutting at Z leaves a single component
     assert TinyLoop(g=3.0, checkpoint="Z").system.state_components() == ["Z.s"]
+
+
+# -- the order of evaluation ---------------------------------------------------
+
+class SumLogic:
+    def __init__(self):
+        self.tensors = []
+
+    def forward(self, tensors):
+        return torch.stack([t.reshape(1) for t in tensors]).sum(0)
+
+
+class ScaleLogic:
+    def __init__(self, k):
+        self.k = k
+        self.tensors = {"x": torch.tensor([0.0])}
+        self.variables = ["x"]
+
+    def forward(self, values):
+        return self.k * values["x"]
+
+
+def with_monitor(sim, logic, node_class=Filter):
+    """Add a node M that reads the delay Z and feeds nothing back."""
+    m = node_class(name="M", logic=logic)
+    sim.system.add_node(m)
+    sim.system.connect_nodes(sim.system.get_node("Z"), m)
+    return m
+
+
+def test_a_monitor_runs_in_every_pass():
+    sim = TinyLoop(g=3.0)
+    m = with_monitor(sim, ScaleLogic(0.5))
+    sim.system.run(6, disable_tqdm=True)
+    z = sim.system.get_node("Z").history
+    assert len(m.history) == len(z) == 6
+    for z_j, m_j in zip(z, m.history):
+        assert float(m_j) == pytest.approx(0.5 * float(z_j), rel=1e-6)
+
+
+def test_a_monitor_with_memory_is_part_of_the_state():
+    """M smooths Z: M.s_new = 0.5 * Z_new + 0.5 * M.s. The loop does not depend on M, so the
+    Jacobian is [[slope, 0], [0.5 * slope, 0.5]]."""
+    g = 3.0
+    sim = TinyLoop(g=g, checkpoint="Z")
+    with_monitor(sim, ESDelayLogic(alpha=0.5), node_class=Delay)
+    assert sim.system.state_components() == ["Z.s", "M.s"]
+    sim.system.run(1, disable_tqdm=True, initial_state={"Z.s": torch.tensor([0.4]), "M.s": torch.tensor([0.1])})
+    J, names = pass_jacobian(sim.system, 0)
+    assert names == ["Z.s", "M.s"]
+    expected = torch.tensor([[true_slope(g), 0.0], [0.5 * true_slope(g), 0.5]])
+    assert torch.allclose(J, expected, atol=1e-6)
+
+
+class FeedForwardLoop(Simulation):
+    """r -> A1 -> P -> A2 -> A1 (checkpoint A1), and r -> FF -> A2 beside the loop.
+
+    A1: e = r - x,   P: y = g * e,   FF: f = k * r,   A2: x = y + f.
+    FF depends on r only, so it is evaluated once. The start-up segment gives x = f (P has no output
+    yet), so e_0 = r - k * r, and every pass maps e to r - g * e - k * r.
+    """
+
+    def __init__(self, g=0.5, k=0.4):
+        super().__init__()
+        r = ReferenceSignal(name="r")
+        r.set_reference_signal(torch.tensor(R))
+        a1 = Aggregator(name="A1", logic=ErrorLogic())
+        p = Population(name="P", logic=GainAgentLogic(g), number_of_agents=1)
+        ff = Filter(name="FF", logic=ScaleLogic(k))
+        a2 = Aggregator(name="A2", logic=SumLogic())
+        self.system.add_nodes([r, a1, p, ff, a2])
+        for u, v in [(r, a1), (r, ff), (a1, p), (p, a2), (ff, a2), (a2, a1)]:
+            self.system.connect_nodes(u, v)
+        self.system.set_start_node(r)
+        self.system.set_checkpoint_node(a1)
+
+
+def test_a_node_feeding_the_loop_from_outside_is_evaluated_once():
+    g, k = 0.5, 0.4
+    sim = FeedForwardLoop(g, k)
+    assert sim.system.state_components() == ["A1"]
+    sim.system.run(5, disable_tqdm=True)
+    assert len(sim.system.get_node("FF").history) == 1
+    e = R - k * R
+    for e_j in sim.system.get_node("A1").history:
+        assert float(e_j) == pytest.approx(e, rel=1e-6)
+        e = R - g * e - k * R
+
+
+def test_a_node_feeding_the_loop_from_outside_is_evaluated_before_a_run_from_a_state():
+    g, k = 0.5, 0.4
+    sim = FeedForwardLoop(g, k)
+    sim.system.run(1, disable_tqdm=True, initial_state={"A1": torch.tensor([0.2])})
+    assert float(sim.system.state_trace[0]["end"]["A1"]) == pytest.approx(R - g * 0.2 - k * R, rel=1e-6)
+
+
+def test_a_checkpoint_on_one_of_two_parallel_branches_is_refused():
+    """r -> A1 -> {P1, P2} -> A2 -> A1. Cutting at P1 leaves the cycle through P2 uncut."""
+    sim = Simulation()
+    r = ReferenceSignal(name="r")
+    r.set_reference_signal(torch.tensor(R))
+    a1, a2 = Aggregator(name="A1", logic=SumLogic()), Aggregator(name="A2", logic=SumLogic())
+    p1 = Population(name="P1", logic=GainAgentLogic(0.5), number_of_agents=1)
+    p2 = Population(name="P2", logic=GainAgentLogic(0.5), number_of_agents=1)
+    sim.system.add_nodes([r, a1, p1, p2, a2])
+    for u, v in [(r, a1), (a1, p1), (a1, p2), (p1, a2), (p2, a2), (a2, a1)]:
+        sim.system.connect_nodes(u, v)
+    sim.system.set_start_node(r)
+    sim.system.set_checkpoint_node(a1)
+    sim.system.run(2, disable_tqdm=True)  # the checkpoint on the shared path is fine
+    sim.system.set_checkpoint_node(p1)
+    with pytest.raises(ValueError, match="does not cut every cycle"):
+        sim.system.run(2, disable_tqdm=True)
 
 
 # -- runs from a chosen state --------------------------------------------------
