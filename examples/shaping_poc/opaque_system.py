@@ -5,8 +5,9 @@ A1 forms the error e = r - y, the filter F distorts it nonlinearly, the controll
 network with fixed random weights, and the agent P1 draws one of three sigmoid response modes
 with law mu at every step.
 
-Everything is computed by running the graph with ControlSystem.run(): a run starts from a chosen
-state through ``initial_outputs={"P1": y}``, and one pass from y is ``run(1)``.
+Everything is computed by running the graph with ControlSystem.run(): ``simulate()`` starts a run
+from a chosen answer through ``initial_outputs={"P1": y}``; one round from y (``step``, ``maps``,
+``slopes``) is ``one_pass``, which runs one full pass from P1's answer y to its next answer.
 """
 
 import numpy as np

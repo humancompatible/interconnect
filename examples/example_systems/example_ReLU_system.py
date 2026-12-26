@@ -25,7 +25,7 @@ class ExampleReLUSim(Simulation):
                 tensors = [tensors]
             self.tensors = tensors
             result = torch.sum(
-                torch.stack([torch.sum(t.detach().clone().requires_grad_()) for t in self.tensors])).unsqueeze(dim=0)
+                torch.stack([torch.sum(t) for t in self.tensors])).unsqueeze(dim=0)
             return result
 
     class AggregatorLogic2:
