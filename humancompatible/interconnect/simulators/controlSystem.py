@@ -361,8 +361,9 @@ class ControlSystem:
         :param initial_outputs: Output values that nodes hold before the first iteration, keyed by node
             or node name. Nodes that read a loop's feedback in the first iteration see these values
             instead of nothing, so a run can start from a chosen state. They are not added to the
-            nodes' history. Autograd connections are kept, so the outputs of the run can be
-            differentiated with respect to them.
+            nodes' history. Autograd connections to them reach only to the end of the start-up
+            segment, where the graph is cut; to differentiate a pass with respect to its starting
+            values, use ``initial_state``.
         :type initial_outputs: dict, optional, default=None
 
         :param initial_state: Value of every state component (names from :meth:`state_components`)

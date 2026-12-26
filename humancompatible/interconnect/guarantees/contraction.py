@@ -51,9 +51,11 @@ def pass_jacobian(system, k=-1):
     Rows and columns follow ``system.state_components()`` (each component flattened); components
     that are not floating-point tensors (e.g. an integer ladder rung) are left out.
 
-    Cheap check: raises if a component at the end of the pass has no autograd path to the state at
-    its start. That happens when a logic cuts the graph inside the pass (e.g. ``.detach()`` or
-    re-rooting its inputs), which would otherwise give a silent zero instead of the real slope.
+    The Jacobian is only as correct as the autograd graph. It raises if a component at the end of the
+    pass has no autograd path to the state at its start, i.e. a logic cuts the graph completely inside
+    the pass (e.g. ``.detach()`` or re-rooting its inputs). A partial cut, where some path remains, is
+    NOT detected and gives a wrong Jacobian; so does memory that a logic keeps without exposing it
+    through ``get_state`` / ``set_state`` / ``reset``. Logics must not cut the graph or hide memory.
 
     :param k: index into ``system.state_trace``; the default is the last pass.
     :return: (J, names): ``J`` a 2-D tensor, ``names`` the components in its row/column order.
